@@ -11,6 +11,12 @@ endif()
 
 add_executable(cmdtab WIN32 "src/cmdtab.c" "res/cmdtab.rc")
 
+# cmdtab.rc already embeds res/cmdtab.manifest (resource type 24, id 1);
+# keep the linker from embedding a second, conflicting default manifest
+if(MSVC)
+	target_link_options(cmdtab PRIVATE /MANIFEST:NO)
+endif()
+
 # Statically link the C runtime to avoid redistributable dependencies
 # This ensures the executable works without VCRUNTIME140.dll or UCRTBASE.dll
 set_property(TARGET cmdtab PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

@@ -49,7 +49,10 @@ WINBASEAPI LONG WINAPI GetApplicationUserModelId(HANDLE hProcess, UINT32* applic
 #include "propkey.h" // For PKEY_AppUserModel_ID
 #include "propsys.h" // For IPropertyStore
 #include "shobjidl.h" // For IShellItem, IShellItemImageFactory
+#include <mmsystem.h> // PlaySound
+#include <shellscalingapi.h> // GetDpiForMonitor
 
+#ifdef _MSC_VER
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "msimg32.lib") // For AlphaBlend (pixel icons)
 #pragma comment(lib, "shlwapi.lib") // Only used by StringFileName for PathFindFileNameW?
@@ -57,8 +60,9 @@ WINBASEAPI LONG WINAPI GetApplicationUserModelId(HANDLE hProcess, UINT32* applic
 #pragma comment(lib, "pathcch.lib")
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "propsys.lib") // For UWP property access
-
-#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='amd64' publicKeyToken='6595b64144ccf1df' language='*'\"")
+#pragma comment(lib, "winmm.lib") // PlaySound
+#pragma comment(lib, "shcore.lib") // GetDpiForMonitor
+#endif
 
 //==============================================================================
 // Utility belt
@@ -77,6 +81,7 @@ typedef unsigned int        u32;
 typedef unsigned long long  u64;
 typedef signed int          i32;
 typedef signed long long    i64;
+typedef float               f32;
 typedef signed int         bool;
 typedef ptrdiff_t          size;
 typedef void* handle;
@@ -106,6 +111,10 @@ static const string ExplorerExploreClass = string(L"ExploreWClass");
 #define LABEL_PAD_V     10
 #define LABEL_FONT_SIZE 14
 #define LABEL_AREA_HEIGHT 40
+
+// Deferred from the low-level keyboard hook: showing a modal dialog inside the
+// hook callback can make Windows silently remove the hook on timeout.
+#define WM_CMDTAB_ADD_TO_BLACKLIST (WM_APP + 1)
 
 static bool StringsAreEqual(string* s1, string* s2)
 {
@@ -618,7 +627,7 @@ static string GetExePath(handle hwnd)
 	string path = { 0 };
 	ULONG pid;
 	GetWindowThreadProcessId(hwnd, &pid);
-	handle process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid);
+	handle process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
 	if (!process || process == INVALID_HANDLE_VALUE) {
 		Print(L"WARNING couldn't open process with pid: %u\n", pid);
 		return path;
@@ -695,7 +704,7 @@ static string GetAppName(string* filepath)
 	if (!(versionInfo.size = GetFileVersionInfoSizeW(filepath->text, null))) {
 		goto abort;
 	}
-	if (!(versionInfo.data = malloc(versionInfo.size))) {
+	if (!(versionInfo.data = HeapAlloc(GetProcessHeap(), 0, versionInfo.size))) {
 		goto abort;
 	}
 	if (!GetFileVersionInfoW(filepath->text, 0, versionInfo.size, versionInfo.data)) {
@@ -740,7 +749,7 @@ success:
 	name.length = value.length < countof(name.text) ? value.length : countof(name.text);
 	name.ok = SUCCEEDED(StringCchCopyNW(name.text, countof(name.text) - 1, value.text, countof(name.text) - 1));
 free:
-	free(versionInfo.data);
+	HeapFree(GetProcessHeap(), 0, versionInfo.data);
 abort:
 	return name;
 }
@@ -1064,6 +1073,7 @@ static handle GetAppIcon(string* filepath)
 	SHFILEINFOW info = { 0 };
 	if (!SHGetFileInfoW(filepath->text, 0, &info, sizeof info, SHGFI_SYSICONINDEX)) { // 2nd arg: -1, 0 or FILE_ATTRIBUTE_NORMAL
 		Debug(L"suspicious SHGetFileInfoW return"); // SHGetFileInfoW has special return with SHGFI_SYSICONINDEX flag, which I think should never fail (docs unclear?)
+		IImageList_Release(list);
 		return null;
 	}
 	HICON icon = { 0 };
@@ -1145,6 +1155,27 @@ static void SetAutorun(bool enabled, u16* keyname, u16* args)
 		success = RegDeleteValueW(regkey, keyname);
 		success = RegCloseKey(regkey);
 	}
+	(void)success;
+}
+
+static int GetRegKey(u16* keyname)
+{
+	ULONG value;
+	ULONG size = sizeof value;
+	if (!RegGetValueW(HKEY_CURRENT_USER, L"Software\\cmdtab\\", keyname, RRF_RT_DWORD, null, &value, &size)) {
+		return (int)value;
+	}
+	return -1;
+}
+
+static void SetRegKey(u16* keyname, int value)
+{
+	HKEY regkey;
+	i32 success;
+	success = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\cmdtab\\", 0, null, 0, KEY_SET_VALUE, null, &regkey, null);
+	success = RegSetValueExW(regkey, keyname, 0, REG_DWORD, (VOID*)&value, sizeof value);
+	success = RegCloseKey(regkey);
+	(void)success;
 }
 
 static bool IsKeyDown(u32 key)
@@ -1152,7 +1183,9 @@ static bool IsKeyDown(u32 key)
 	return (bool)(GetAsyncKeyState(key) & 0x8000);
 }
 
-
+static bool AddToBlacklist(string* filename, string* windowClass);
+static void LoadBlacklist(void);
+static void SaveBlacklist(void);
 
 static int ReportWindowHandle(handle hwnd, handle target)
 {
@@ -1162,9 +1195,12 @@ static int ReportWindowHandle(handle hwnd, handle target)
 	string name = StringFileName(&path, false);
 
 	u16 buffer[2048];
-	StringCchPrintfW(buffer, countof(buffer) - 1, L"Add to blacklist?\n\nName:\t%s\nClass:\t%s\n\nPress Ctrl+C to copy this message.\n\nNote: Blacklist not working yet, it does nothing, TODO!", name.text, class.text);
-	SetForegroundWindow(hwnd);
-	return MessageBoxW(hwnd, buffer, L"cmdtab", MB_OK | MB_ICONASTERISK | MB_TASKMODAL) == IDYES;
+	StringCchPrintfW(buffer, countof(buffer) - 1, L"Add to blacklist?\n\nName:\t%s\nClass:\t%s\n\nYes adds this window. Ctrl+C copies the text.", name.text, class.text);
+	SetForegroundWindow(GetLastActivePopup(hwnd));
+	if (MessageBoxW(hwnd, buffer, L"cmdtab", MB_YESNO | MB_ICONASTERISK | MB_TASKMODAL) != IDYES) {
+		return false;
+	}
+	return AddToBlacklist(&name, &class);
 }
 
 static void ReceiveLastInputEvent(void)
@@ -1182,7 +1218,7 @@ static void ReceiveLastInputEvent(void)
 	// invoked vs. cmdtab. In the end, I figured out that instead of sending an AltUp event, if I
 	// just steal focus as quickly as possible upon activation, the menu selection does not get stuck,
 	// and the behavior exhibited perfectly matches Windows' normal AltTab. Success!
-	SendInput(1, &(INPUT){.type = INPUT_KEYBOARD}, sizeof(INPUT));
+	SendInput(1, &(INPUT){.type = INPUT_MOUSE}, sizeof(INPUT));
 }
 
 static void ShowWindowX(handle hwnd) // ShowWindow already taken
@@ -1194,13 +1230,14 @@ static void ShowWindowX(handle hwnd) // ShowWindow already taken
 		else {
 			ShowWindow(hwnd, SW_SHOWNA);
 		}
-		if (SetForegroundWindow(GetAppHost(hwnd))) {
+		if (SetForegroundWindow(GetLastActivePopup(GetAppHost(hwnd)))) {
 			Print(L"switch to ");
 			PrintWindowX(hwnd);
 		}
 		else {
-			Print(L"couldn't switch to ");
+			Print(L"ERROR couldn't switch to:");
 			PrintWindowX(hwnd);
+			PlaySound(L"SystemHand", null, SND_ASYNC);
 		}
 	}
 	else {
@@ -1265,6 +1302,7 @@ struct config {
 	bool showSwitcherForWindows;
 	bool wrapbump;
 	bool restoreOnCancel;
+	bool groupByApp;
 	// Appearance
 	bool darkmode;
 	bool hideTaskbar;
@@ -1286,7 +1324,8 @@ struct app {
 	handle icon;                // Big app icon.
 	handle iconBmp;             // High-quality scaled copy of 'icon' (null = draw icon directly).
 	u32 iconBmpSize;            // Edge length of 'iconBmp' in pixels.
-	handle window;              // The specific window handle for this entry.
+	handle windows[64];         // App windows that can be switched to.
+	size windowsCount;          // Number of elements in 'windows' array.
 	string windowTitle;         // Full window title for display.
 };
 
@@ -1305,8 +1344,13 @@ static RECT DrawingRect;        // Size of the off-screen bitmap.
 // Live layered glass when transparency effects are on (decided at startup);
 // otherwise the window stays opaque and RedrawSwitcher paints software blur.
 static bool UseLayeredGlass = false;
-static u16 Keyboard[16];        // 256 bits to track key repeat for low-level keyboard hook.
+static f32 UiScale = 1.0f;      // DPI scale of the monitor where the switcher is shown.
+static u8 Keyboard[32];         // 256 bits to track key repeat for low-level keyboard hook.
 static i32 MouseX, MouseY;      // Mouse position, for highlighting and clicking app icons.
+static bool MouseDown;          // Is left mouse button down?
+static struct app* MouseApp;    // App under the cursor, if any.
+static u16 BlacklistName[32][MAX_PATH];
+static u16 BlacklistClass[32][MAX_PATH];
 
 static struct config Config = { // cmdtab settings
 	// Hotkeys
@@ -1321,6 +1365,7 @@ static struct config Config = { // cmdtab settings
 	.showSwitcherForWindows = false,
 	.wrapbump = true,
 	.restoreOnCancel = false,
+	.groupByApp = false,
 	// Appearance
 	.darkmode = false,
 	.hideTaskbar = true,
@@ -1349,6 +1394,13 @@ static void InitConfig(void)
 	Config.hotkeyForApps.key = MapVirtualKeyW(Config.hotkeyForApps.key, MAPVK_VSC_TO_VK_EX);
 	Config.hotkeyForWindows.mod = MapVirtualKeyW(Config.hotkeyForWindows.mod, MAPVK_VSC_TO_VK_EX);
 	Config.hotkeyForWindows.key = MapVirtualKeyW(Config.hotkeyForWindows.key, MAPVK_VSC_TO_VK_EX);
+	{
+		int stored = GetRegKey(L"groupByApp");
+		if (stored >= 0) {
+			Config.groupByApp = stored != 0;
+		}
+	}
+	LoadBlacklist();
 	Config.darkmode = IsDarkModeEnabled();
 	Print(L"darkmode %s\n", Config.darkmode ? L"YES" : L"NO");
 }
@@ -1391,7 +1443,7 @@ static void PrintApps(void)
 	for (int i = 0; i < AppsCount; i++) {
 		Print(L"%i ", i);
 		struct app* app = &Apps[i];
-		PrintWindowX(app->window);
+		PrintWindowX(app->windows[0]);
 		windowsCount += 1;
 	}
 	Print(L"%i apps %i windows, %i history:\n", AppsCount, windowsCount, HistoryCount);
@@ -1430,6 +1482,133 @@ static bool WindowIsBlacklisted(string* filename, string* windowClass)
 		}
 	}
 	return false;
+}
+
+static void BindBlacklistSlot(size i, u16* filename, u16* windowClass)
+{
+	// Copy through temporaries so callers can pass pointers into BlacklistName
+	// and BlacklistClass themselves (SnapshotBlacklistDefaults does that).
+	u16 name[MAX_PATH] = { 0 };
+	u16 class[MAX_PATH] = { 0 };
+	if (filename && filename[0]) {
+		StringCchCopyW(name, countof(name), filename);
+	}
+	if (windowClass && windowClass[0]) {
+		StringCchCopyW(class, countof(class), windowClass);
+	}
+	StringCchCopyW(BlacklistName[i], countof(BlacklistName[i]), name);
+	StringCchCopyW(BlacklistClass[i], countof(BlacklistClass[i]), class);
+	Config.blacklist[i].filename = BlacklistName[i][0] ? BlacklistName[i] : null;
+	Config.blacklist[i].windowClass = BlacklistClass[i][0] ? BlacklistClass[i] : null;
+}
+
+static void SnapshotBlacklistDefaults(void)
+{
+	for (size i = 0; i < countof(Config.blacklist); i++) {
+		BindBlacklistSlot(i, Config.blacklist[i].filename, Config.blacklist[i].windowClass);
+	}
+}
+
+static void SaveBlacklist(void)
+{
+	u16 buf[32 * (MAX_PATH + MAX_PATH + 4)];
+	size pos = 0;
+	HKEY regkey;
+	i32 success;
+
+	for (size i = 0; i < countof(Config.blacklist); i++) {
+		u16 line[MAX_PATH * 2 + 4];
+		u16* filename = Config.blacklist[i].filename ? Config.blacklist[i].filename : L"";
+		u16* windowClass = Config.blacklist[i].windowClass ? Config.blacklist[i].windowClass : L"";
+		if (!filename[0] && !windowClass[0]) {
+			break;
+		}
+		StringCchPrintfW(line, countof(line), L"%s\t%s", filename, windowClass);
+		size len = wcslen(line);
+		if (pos + len + 2 >= countof(buf)) {
+			break;
+		}
+		memcpy(buf + pos, line, (len + 1) * sizeof(u16));
+		pos += len + 1;
+	}
+	buf[pos++] = 0; // extra null for REG_MULTI_SZ
+
+	success = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\cmdtab\\", 0, null, 0, KEY_SET_VALUE, null, &regkey, null);
+	if (success == ERROR_SUCCESS) {
+		success = RegSetValueExW(regkey, L"blacklist", 0, REG_MULTI_SZ, (UCHAR*)buf, (DWORD)(pos * sizeof(u16)));
+		RegCloseKey(regkey);
+	}
+	(void)success;
+}
+
+static void LoadBlacklist(void)
+{
+	u16 buf[32 * (MAX_PATH + MAX_PATH + 4)];
+	ULONG bytes = sizeof buf;
+	ULONG type = 0;
+
+	SnapshotBlacklistDefaults();
+
+	if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\cmdtab\\", L"blacklist", RRF_RT_REG_MULTI_SZ, &type, buf, &bytes) != ERROR_SUCCESS) {
+		return;
+	}
+
+	memset(Config.blacklist, 0, sizeof Config.blacklist);
+	memset(BlacklistName, 0, sizeof BlacklistName);
+	memset(BlacklistClass, 0, sizeof BlacklistClass);
+
+	size slot = 0;
+	u16* p = buf;
+	u16* end = buf + bytes / sizeof *buf;
+	while (p < end && *p && slot < countof(Config.blacklist)) {
+		size length = wcslen(p);
+		u16* tab = wcschr(p, L'\t');
+		if (tab) {
+			*tab = 0;
+			BindBlacklistSlot(slot, p, tab + 1);
+			*tab = L'\t';
+		}
+		else {
+			BindBlacklistSlot(slot, p, null);
+		}
+		slot++;
+		p += length + 1;
+	}
+}
+
+static bool AddToBlacklist(string* filename, string* windowClass)
+{
+	u16* name = (filename && filename->ok && filename->text[0]) ? filename->text : null;
+	u16* class = (windowClass && windowClass->ok && windowClass->text[0]) ? windowClass->text : null;
+	size slot = countof(Config.blacklist);
+
+	if (!name && !class) {
+		Error(Switcher, L"Could not determine the window's executable or class.");
+		return false;
+	}
+
+	for (size i = 0; i < countof(Config.blacklist); i++) {
+		struct identifier* entry = &Config.blacklist[i];
+		if (!entry->filename && !entry->windowClass) {
+			slot = i;
+			break;
+		}
+		// An entry covers this window if every part it specifies matches
+		bool nameCovered = !entry->filename || (name && !wcscmp(entry->filename, name));
+		bool classCovered = !entry->windowClass || (class && !wcscmp(entry->windowClass, class));
+		if (nameCovered && classCovered) {
+			Print(L"blacklist: already covered by %s / %s\n", entry->filename ? entry->filename : L"*", entry->windowClass ? entry->windowClass : L"*");
+			return true;
+		}
+	}
+	if (slot >= countof(Config.blacklist)) {
+		Error(Switcher, L"The blacklist is full (32 entries).");
+		return false;
+	}
+	BindBlacklistSlot(slot, name, class);
+	SaveBlacklist();
+	Print(L"blacklisted %s / %s\n", name ? name : L"*", class ? class : L"*");
+	return true;
 }
 
 static void AddToHistory(handle hwnd) {
@@ -1529,7 +1708,22 @@ static void AddToSwitcher(handle hwnd)
 		return;
 	}
 
-	// 5. Create individual entry for each window (no grouping)
+	// 5. Group by app when enabled; otherwise one switcher slot per window
+	if (Config.groupByApp) {
+		for (int i = 0; i < AppsCount; i++) {
+			if (StringsAreEqual(&filepath, &Apps[i].path)) {
+				if (Apps[i].windowsCount >= countof(Apps[i].windows)) {
+					Error(Switcher, L"ERROR reached max. windows for app\n");
+					return;
+				}
+				Apps[i].windows[Apps[i].windowsCount++] = hwnd;
+				Print(L"add window %s", GetAppHost(hwnd) != hwnd ? L"(uwp) " : L"");
+				PrintWindowX(hwnd);
+				return;
+			}
+		}
+	}
+
 	if (AppsCount >= countof(Apps)) {
 		Error(Switcher, L"ERROR reached max. windows\n");
 		return;
@@ -1543,7 +1737,8 @@ static void AddToSwitcher(handle hwnd)
 
 	// Set basic app info
 	app->path = filepath;
-	app->window = hwnd;
+	app->windows[0] = hwnd;
+	app->windowsCount = 1;
 
 	// Check if this is a UWP app and handle it specially
 	bool isUWP = IsUWPApp(hwnd);
@@ -1652,22 +1847,26 @@ static void AddToSwitcher(handle hwnd)
 
 static void ActivateWindow(handle hwnd)
 {
-	// Find the specific window entry and move it to front
-	struct app* targetApp = null;
-	int targetIndex = -1;
-
+	struct app* app = null;
+	handle* window = null;
 	for (int i = 0; i < AppsCount; i++) {
-		if (Apps[i].window == hwnd) {
-			targetApp = &Apps[i];
-			targetIndex = i;
-			break;
+		app = &Apps[i];
+		for (int j = 0; j < app->windowsCount; j++) {
+			if (app->windows[j] == hwnd) {
+				window = &app->windows[j];
+				break;
+			}
 		}
+		if (window) break;
 	}
-
-	// Move window to front of list if found and not already first
-	if (targetApp && targetIndex > 0) {
-		struct app temp = *targetApp;
-		memmove(&Apps[1], &Apps[0], sizeof(Apps[0]) * targetIndex);
+	if (!window) return;
+	if (window > &app->windows[0]) {
+		memmove(&app->windows[1], &app->windows[0], sizeof app->windows[0] * (window - app->windows));
+		app->windows[0] = hwnd;
+	}
+	if (app > &Apps[0]) {
+		struct app temp = *app;
+		memmove(&Apps[1], &Apps[0], sizeof Apps[0] * (app - Apps));
 		Apps[0] = temp;
 	}
 }
@@ -1699,7 +1898,7 @@ static void SelectFirstWindow(void)
 {
 	if (AppsCount > 0) {
 		SelectedApp = &Apps[0];
-		SelectedWindow = Apps[0].window; // Point directly to the window handle
+		SelectedWindow = Apps[0].windows[0];
 		RestorableWindow = GetForegroundWindow();
 	}
 	else {
@@ -1743,7 +1942,7 @@ static HRGN MakeRoundedRgn(RECT rc, int r)
 
 	int maxRects = 2 * r + 1;
 	size_t bytes = sizeof(RGNDATAHEADER) + sizeof(RECT) * (size_t)maxRects;
-	RGNDATA* data = (RGNDATA*)malloc(bytes);
+	RGNDATA* data = (RGNDATA*)HeapAlloc(GetProcessHeap(), 0, bytes);
 	if (!data) return CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
 	RECT* rects = (RECT*)data->Buffer;
 	int n = 0;
@@ -1775,7 +1974,7 @@ static HRGN MakeRoundedRgn(RECT rc, int r)
 	data->rdh.nRgnSize = n * sizeof(RECT);
 	data->rdh.rcBound = rc;
 	HRGN rgn = ExtCreateRegion(null, (DWORD)bytes, data);
-	free(data);
+	HeapFree(GetProcessHeap(), 0, data);
 	return rgn;
 }
 
@@ -1801,6 +2000,47 @@ static void UpdateSwitcherWindowRegion(u32 width, u32 dockHeight, RECT* labelRec
 	SetWindowRgn(Switcher, MakeDockLabelRegion(width, dockHeight, labelRect, hasLabel), TRUE);
 }
 
+static void SelectSameApp(bool reverse, bool wrap)
+{
+	if (!SelectedApp || AppsCount <= 0) return;
+	struct app* firstApp = &Apps[0];
+	struct app* lastApp = &Apps[AppsCount - 1];
+	if (reverse) {
+		for (struct app* app = SelectedApp - 1; app >= firstApp; app--) {
+			if (StringsAreEqual(&app->path, &SelectedApp->path)) {
+				SelectedApp = app;
+				SelectedWindow = SelectedApp->windows[0];
+				return;
+			}
+		}
+		if (!wrap) return;
+		for (struct app* app = lastApp; app > SelectedApp; app--) {
+			if (StringsAreEqual(&app->path, &SelectedApp->path)) {
+				SelectedApp = app;
+				SelectedWindow = SelectedApp->windows[0];
+				return;
+			}
+		}
+	}
+	else {
+		for (struct app* app = SelectedApp + 1; app <= lastApp; app++) {
+			if (StringsAreEqual(&app->path, &SelectedApp->path)) {
+				SelectedApp = app;
+				SelectedWindow = SelectedApp->windows[0];
+				return;
+			}
+		}
+		if (!wrap) return;
+		for (struct app* app = firstApp; app < SelectedApp; app++) {
+			if (StringsAreEqual(&app->path, &SelectedApp->path)) {
+				SelectedApp = app;
+				SelectedWindow = SelectedApp->windows[0];
+				return;
+			}
+		}
+	}
+}
+
 static void SelectNextWindow(bool applevel, bool reverse, bool wrap)
 {
 	if (!SelectedApp) {
@@ -1809,7 +2049,36 @@ static void SelectNextWindow(bool applevel, bool reverse, bool wrap)
 		return;
 	}
 
-	// Since each entry is now a single window, navigation is always at "app level"
+	if (!applevel) {
+		if (Config.groupByApp && SelectedApp->windowsCount > 1) {
+			handle* firstWindow = &SelectedApp->windows[0];
+			handle* lastWindow = &SelectedApp->windows[SelectedApp->windowsCount - 1];
+			handle* current = firstWindow;
+			for (int i = 0; i < SelectedApp->windowsCount; i++) {
+				if (SelectedApp->windows[i] == SelectedWindow) {
+					current = &SelectedApp->windows[i];
+					break;
+				}
+			}
+			if (reverse) {
+				if (current > firstWindow) current--;
+				else if (wrap) current = lastWindow;
+			}
+			else {
+				if (current < lastWindow) current++;
+				else if (wrap) current = firstWindow;
+			}
+			SelectedWindow = *current;
+			Print(L"select ");
+			PrintWindowX(SelectedWindow);
+			return;
+		}
+		SelectSameApp(reverse, wrap);
+		Print(L"select ");
+		PrintWindowX(SelectedWindow);
+		return;
+	}
+
 	struct app* firstApp = &Apps[0];
 	struct app* lastApp = &Apps[AppsCount - 1];
 
@@ -1830,11 +2099,23 @@ static void SelectNextWindow(bool applevel, bool reverse, bool wrap)
 		}
 	}
 
-	SelectedWindow = SelectedApp->window;
+	SelectedWindow = SelectedApp->windows[0];
 	NavLog(L"step sel=%d count=%d", (int)(SelectedApp - Apps), (int)AppsCount);
 
 	Print(L"select ");
 	PrintWindowX(SelectedWindow);
+}
+
+static u32 GetDpiForMouseMonitor(void)
+{
+	POINT mousePos = { 0 };
+	GetCursorPos(&mousePos);
+	HMONITOR mouseMonitor = MonitorFromPoint(mousePos, MONITOR_DEFAULTTONEAREST);
+	UINT dpiX = 96, dpiY = 96;
+	if (FAILED(GetDpiForMonitor(mouseMonitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))) {
+		dpiX = 96;
+	}
+	return (u32)dpiX;
 }
 
 static void ResizeSwitcher(void)
@@ -1845,25 +2126,32 @@ static void ResizeSwitcher(void)
 	MONITORINFO mi = { .cbSize = sizeof(MONITORINFO) };
 	GetMonitorInfoW(MonitorFromPoint(mousePos, MONITOR_DEFAULTTONEAREST), &mi);
 
+	// Scale the dock with the monitor's DPI. At 96 DPI this is a no-op.
+	f32 scale = GetDpiForMouseMonitor() / 96.0f;
+	if (scale <= 0) {
+		scale = 1.0f;
+	}
+	UiScale = scale;
+
 	// Calculate available screen width
 	u32 screenWidth = mi.rcMonitor.right - mi.rcMonitor.left;
 	u32 screenHeight = mi.rcMonitor.bottom - mi.rcMonitor.top;
 
 	// Base metrics
-	const u32 maxIconWidth = 132;
-	const u32 minIconWidth = 48;
-	const u32 basePadding = 26;
-	const u32 sideGutter = 34;      // Always keep side breathing room (Apple-like)
+	const u32 maxIconWidth = (u32)(132 * scale);
+	const u32 minIconWidth = (u32)(48 * scale);
+	const u32 basePadding = (u32)(26 * scale);
+	const u32 sideGutter = (u32)(34 * scale); // Always keep side breathing room (Apple-like)
 
 	u32 iconWidth = maxIconWidth;
-	u32 iconPadding = 12;
-	u32 padding = basePadding; // vertical padding (top/bottom of icons)
-	u32 horzPad = 14;          // side padding; + iconPadding = 26, matches vertical
+	u32 iconPadding = (u32)(12 * scale);
+	u32 padding = basePadding;         // vertical padding (top/bottom of icons)
+	u32 horzPad = (u32)(14 * scale);   // side padding; + iconPadding = 26, matches vertical
 
 	u32 w = 0;
 	u32 usableWidth = screenWidth > sideGutter * 2 ? screenWidth - sideGutter * 2 : screenWidth;
 	u32 marginWidth = 2 * horzPad;
-	u32 requiredWidth = (AppsCount * iconWidth) + (AppsCount * iconPadding * 2) + marginWidth;
+	u32 requiredWidth = ((u32)AppsCount * iconWidth) + ((u32)AppsCount * iconPadding * 2) + marginWidth;
 
 	// Keep natural size whenever possible; only shrink when it doesn't fit.
 	if (requiredWidth <= usableWidth) {
@@ -1871,20 +2159,20 @@ static void ResizeSwitcher(void)
 	}
 	else {
 		w = usableWidth;
-		u32 availableWidth = w - marginWidth - (AppsCount * iconPadding * 2);
+		u32 availableWidth = w - marginWidth - ((u32)AppsCount * iconPadding * 2);
 		if (AppsCount > 0) {
-			iconWidth = max(minIconWidth, availableWidth / AppsCount);
+			iconWidth = max(minIconWidth, availableWidth / (u32)AppsCount);
 		}
 	}
 
 	// Dock height (icons) plus space below for the app-name label pill
 	u32 dockHeight = (u32)(padding + iconWidth + padding);
-	u32 maxDockHeight = min((u32)300, (u32)(screenHeight * 0.90f));
+	u32 maxDockHeight = min((u32)(300 * scale), (u32)(screenHeight * 0.90f));
 	if (dockHeight > maxDockHeight) {
 		dockHeight = maxDockHeight;
 	}
 
-	u32 h = dockHeight + LABEL_GAP + LABEL_AREA_HEIGHT;
+	u32 h = dockHeight + (u32)(LABEL_GAP * scale) + (u32)(LABEL_AREA_HEIGHT * scale);
 	i32 x = mi.rcMonitor.left + (screenWidth - w) / 2;
 	i32 y = mi.rcMonitor.top + (mi.rcMonitor.bottom - mi.rcMonitor.top - h) / 2;
 
@@ -1895,6 +2183,12 @@ static void ResizeSwitcher(void)
 	Config.switcherVertMargin = padding;
 
 	MoveWindow(Switcher, x, y, w, h, false); // Yes, "MoveWindow" means "ResizeWindow"
+
+	// Prevent accidental mouse selection after the window jumps under the cursor
+	MouseX = 0;
+	MouseY = 0;
+	MouseApp = null;
+	MouseDown = false;
 
 	// Resize off-screen double-buffering bitmap
 	RECT resized = { x, y, x + w, y + h };
@@ -2208,7 +2502,7 @@ static bool RasterizeLabel(label_mask* out, u16* text, int length, HFONT font)
 	SelectObject(maskContext, oldFont);
 	GdiFlush();
 
-	u8* coverage = (u8*)malloc((size_t)mw * (size_t)mh);
+	u8* coverage = (u8*)HeapAlloc(GetProcessHeap(), 0, (size_t)mw * (size_t)mh);
 	if (coverage) {
 		u32* mask = (u32*)maskBits;
 		i32 inkL = mw, inkR = 0;
@@ -2240,7 +2534,7 @@ static i32 MeasureLabelInkWidth(u16* text, int length, HFONT font)
 	label_mask m;
 	if (!RasterizeLabel(&m, text, length, font)) return 0;
 	i32 width = m.inkR > m.inkL ? m.inkR - m.inkL : 0;
-	free(m.coverage);
+	HeapFree(GetProcessHeap(), 0, m.coverage);
 	return width;
 }
 
@@ -2257,7 +2551,7 @@ static void DrawLabelText(u32 color, RECT textRect, u16* text, int length, HFONT
 	label_mask m;
 	if (!RasterizeLabel(&m, text, length, font)) return;
 	i32 inkW = m.inkR - m.inkL;
-	if (inkW <= 0) { free(m.coverage); return; }
+	if (inkW <= 0) { HeapFree(GetProcessHeap(), 0, m.coverage); return; }
 
 	i32 boxW = textRect.right - textRect.left;
 	i32 boxH = textRect.bottom - textRect.top;
@@ -2287,7 +2581,7 @@ static void DrawLabelText(u32 color, RECT textRect, u16* text, int length, HFONT
 		}
 	}
 	GdiFlush();
-	free(m.coverage);
+	HeapFree(GetProcessHeap(), 0, m.coverage);
 }
 
 static void RedrawSwitcher(void)
@@ -2310,6 +2604,11 @@ static void RedrawSwitcher(void)
 	// icon's Flock-style radius plus the gap between icon and highlight.
 	u32 iconSize = ICON_WIDTH - iconInset;
 	u32 selectedRadius = (u32)(iconSize * RADIUS_RATIO + 0.5f) + selectedInset + iconInset / 2;
+	// Label metrics scale with the monitor DPI, like the rest of the dock.
+	i32 labelGap = (i32)(LABEL_GAP * UiScale);
+	i32 labelPadH = (i32)(LABEL_PAD_H * UiScale);
+	i32 labelPadV = (i32)(LABEL_PAD_V * UiScale);
+	i32 labelFontSize = (i32)(LABEL_FONT_SIZE * UiScale);
 
 	RECT rect = { 0 };
 	GetClientRect(Switcher, &rect);
@@ -2346,14 +2645,15 @@ static void RedrawSwitcher(void)
 		i32  right = left + width;
 		i32 bottom = top + height;
 
-		if (app == SelectedApp) {
+		if (app == SelectedApp || (MouseApp == app && app)) {
 			RECT selectedRect = {
 				left - (i32)selectedInset,
 				top - (i32)selectedInset,
 				right + (i32)selectedInset,
 				bottom + (i32)selectedInset
 			};
-			FillRoundedHighlight(selectedRect, selectedRadius, SELECTED_BG, 90);
+			u8 highlightAlpha = (MouseApp == app && MouseDown) ? 140 : (app == SelectedApp ? 90 : 50);
+			FillRoundedHighlight(selectedRect, selectedRadius, SELECTED_BG, highlightAlpha);
 		}
 
 		i32 drawLeft = left + (i32)iconInset / 2;
@@ -2393,7 +2693,7 @@ static void RedrawSwitcher(void)
 
 	if (SelectedApp && SelectedApp->name.ok && SelectedApp->name.length > 0) {
 		HFONT labelFont = CreateFontW(
-			-LABEL_FONT_SIZE, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+			-labelFontSize, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
 			DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
 			ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI"
 		);
@@ -2404,10 +2704,10 @@ static void RedrawSwitcher(void)
 		TEXTMETRICW textMetrics = { 0 };
 		GetTextMetricsW(DrawingContext, &textMetrics);
 
-		i32 labelWidth = MeasureLabelInkWidth(SelectedApp->name.text, (int)SelectedApp->name.length, labelFont) + LABEL_PAD_H * 2;
-		i32 labelHeight = textMetrics.tmHeight + LABEL_PAD_V * 2;
+		i32 labelWidth = MeasureLabelInkWidth(SelectedApp->name.text, (int)SelectedApp->name.length, labelFont) + labelPadH * 2;
+		i32 labelHeight = textMetrics.tmHeight + labelPadV * 2;
 		i32 labelLeft = rect.right / 2 - labelWidth / 2;
-		i32 labelTop = (i32)DOCK_HEIGHT + LABEL_GAP;
+		i32 labelTop = (i32)DOCK_HEIGHT + labelGap;
 
 		labelRect = (RECT){ labelLeft, labelTop, labelLeft + labelWidth, labelTop + labelHeight };
 		hasLabel = true;
@@ -2423,10 +2723,10 @@ static void RedrawSwitcher(void)
 		// itself is composited with per-pixel alpha so it stays sharp and fully
 		// opaque instead of inheriting the glass tint.
 		RECT textRect = {
-			labelRect.left + LABEL_PAD_H,
-			labelRect.top + LABEL_PAD_V,
-			labelRect.right - LABEL_PAD_H,
-			labelRect.bottom - LABEL_PAD_V
+			labelRect.left + labelPadH,
+			labelRect.top + labelPadV,
+			labelRect.right - labelPadH,
+			labelRect.bottom - labelPadV
 		};
 		DrawLabelText(LABEL_TEXT, textRect, SelectedApp->name.text, (int)SelectedApp->name.length, labelFont);
 
@@ -2453,9 +2753,48 @@ static void RedrawSwitcher(void)
 	}
 }
 
+static struct app* GetAppForPosition(i32 x, i32 y)
+{
+	u32 ICON_WIDTH = Config.iconWidth;
+	u32 ICON_PAD = Config.iconHorzPadding;
+	u32 HORZ_PAD = Config.switcherHorzMargin;
+	u32 VERT_PAD = Config.switcherVertMargin;
+	u32 DOCK_HEIGHT = Config.switcherHeight;
+
+	RECT rect = { 0 };
+	GetClientRect(Switcher, &rect);
+	i32 rowWidth = (i32)AppsCount * ((i32)ICON_WIDTH + (i32)ICON_PAD * 2);
+	i32 rowOffset = ((i32)rect.right - (i32)HORZ_PAD * 2 - rowWidth) / 2;
+	if (rowOffset < 0) rowOffset = 0;
+
+	for (int i = 0; i < AppsCount; i++) {
+		i32 left = GetAppIconLeft(i, ICON_WIDTH, ICON_PAD, HORZ_PAD) + rowOffset;
+		RECT appRect = {
+			left - (i32)ICON_PAD,
+			0,
+			left + (i32)ICON_WIDTH + (i32)ICON_PAD,
+			(i32)DOCK_HEIGHT
+		};
+		(void)VERT_PAD;
+		if (PtInRect(&appRect, (POINT) { x, y })) {
+			return &Apps[i];
+		}
+	}
+	return null;
+}
+
+static void SendModKeysUp(void)
+{
+	SendInput(2,
+		(INPUT[]) {
+			(INPUT){ .type = INPUT_KEYBOARD, .ki.wVk = (WORD)Config.hotkeyForApps.mod, .ki.dwFlags = KEYEVENTF_KEYUP },
+			(INPUT){ .type = INPUT_KEYBOARD, .ki.wVk = (WORD)Config.hotkeyForWindows.mod, .ki.dwFlags = KEYEVENTF_KEYUP },
+		},
+		sizeof(INPUT));
+}
+
 static void ShowSwitcher(void)
 {
-	//ReceiveLastInputEvent();
 	PresentSwitcher(); // No stale first frame: present before showing
 	ShowWindow(Switcher, SW_SHOWNA);
 	if (SetForegroundWindow(Switcher)) {
@@ -2480,6 +2819,8 @@ static void CancelSwitcher(bool restore)
 	SelectedApp = null;
 	SelectedWindow = null;
 	RestorableWindow = null;
+	MouseApp = null;
+	MouseDown = false;
 }
 
 //static void CloseWindows(handle hwnd) // Alternative to TerminateWindowProcess
@@ -2508,6 +2849,9 @@ static bool SetKey(u32 key, bool down)
 #ifndef CHAR_BIT
 #define CHAR_BIT 8
 #endif
+	if (key >= 256) {
+		return false;
+	}
 
 	bool wasdown = Keyboard[key / CHAR_BIT] & (1 << (key % CHAR_BIT)); // getbit
 	if (down) {
@@ -2529,14 +2873,11 @@ static LRESULT CALLBACK KeyboardHookProcedure(int code, WPARAM wparam, LPARAM lp
 	u32 keyCode = kbd->vkCode;
 	bool keyDown = !(bool)(kbd->flags & LLKHF_UP);
 
-#ifdef _DEBUG
-	if ((kbd->flags & LLKHF_INJECTED) == LLKHF_INJECTED) {
-		u16 keyName[32] = { 0 };
-		int length = GetKeyNameTextW(kbd->scanCode << 16, keyName, countof(keyName));
-		Log(L"skip INJECTED INPUT %s %s\n", keyCode ? keyName : L"", keyCode ? keyDown ? L"down" : L"up" : L"");
+	bool injected = (kbd->flags & LLKHF_INJECTED);
+	if (injected && !keyDown && (keyCode == Config.hotkeyForApps.mod || keyCode == Config.hotkeyForWindows.mod)) {
+		Print(L"skip INJECTED INPUT %u %s\n", keyCode, keyDown ? L"down" : L"up");
 		goto passMessage;
 	}
-#endif
 
 	if (!SelectedWindow) {
 
@@ -2614,14 +2955,11 @@ static LRESULT CALLBACK KeyboardHookProcedure(int code, WPARAM wparam, LPARAM lp
 		bool mod2Up = keyCode == Config.hotkeyForWindows.mod && !keyDown;
 
 		if (mod1Up || mod2Up) {
-			// Alt keyup - switch to selected window
-			// Always pass/never consume mod key up, because:
-			// 1) cmdtab never hooks mod keydowns
-			// 2) cmdtab hooks mod keyups, but always passes it through on pain of getting a stuck Alt key because of point 1
+			SendModKeysUp();
 			ReceiveLastInputEvent();
 			ShowWindowX(SelectedWindow);
 			CancelSwitcher(false);
-			goto passMessage; // See note above on "Alt keyup" on why I don't consume this message
+			goto consumeMessage;
 		}
 		else {
 
@@ -2675,22 +3013,18 @@ static LRESULT CALLBACK KeyboardHookProcedure(int code, WPARAM wparam, LPARAM lp
 			// Deactivation
 			// ========================================
 
-			bool escDown = keyCode == VK_ESCAPE && keyDown;
-			bool enterDown = keyCode == VK_RETURN && keyDown;
+			bool escUp = keyCode == VK_ESCAPE && !keyDown;
+			bool enterUp = keyCode == VK_RETURN && !keyDown;
 
 			// Alt-Enter - switch to selected window
-			if (enterDown) {
+			if (enterUp) {
 				ShowWindowX(SelectedWindow);
 				CancelSwitcher(false);
-				// Since our swicher is active, I "own" this hotkey, so I consume this message
-				// This will consume the enterDown event. Windows will not know that Enter was pressed
 				goto consumeMessage;
 			}
 			// Alt-Esc - cancel switching and restore initial window
-			if (escDown) { // BUG There's a bug here if mod1Held and mod2Held aren't both the same key. In that case I'll still pass through the key event, even though I should own it since it's not Alt-Esc
+			if (escUp) {
 				CancelSwitcher(Config.restoreOnCancel);
-				// Since our swicher is active, I "own" this hotkey, so I consume this message
-				// This will consume the escDown event. Windows will not know that Escape was pressed
 				goto consumeMessage;
 			}
 
@@ -2704,7 +3038,8 @@ static LRESULT CALLBACK KeyboardHookProcedure(int code, WPARAM wparam, LPARAM lp
 			bool deleteDown = keyCode == VK_DELETE && keyDown;
 			bool keyMDown = keyCode == 'M' && keyDown;
 			bool keyHDown = keyCode == 'H' && keyDown;
-			bool keyBDown = keyCode == 'B' && keyDown;
+			bool keyBUp = keyCode == 'B' && !keyDown;
+			bool keyGDown = keyCode == 'G' && keyDown;
 
 			// Alt-F4 - quit cmdtab
 			if (keyF4Down) {
@@ -2738,14 +3073,41 @@ static LRESULT CALLBACK KeyboardHookProcedure(int code, WPARAM wparam, LPARAM lp
 			}
 			// Alt-H - hide selected window
 			if (keyHDown) {
-				//HideWindow(SelectedWindow); // WARNING Can't use this because we filter out hidden windows
+				MinimizeWindow(SelectedWindow);
 				goto consumeMessage;
 			}
-			// Alt-B - display app name and window class to user, to add in blacklist
-			if (keyBDown) {
+			// Alt-B - add selected window to blacklist
+			if (keyBUp) {
 				handle selectedWindow = SelectedWindow; // CancelSwitcher resets SelectedWindow
 				CancelSwitcher(false);
-				ReportWindowHandle(Switcher, selectedWindow);
+				PostMessageW(Switcher, WM_CMDTAB_ADD_TO_BLACKLIST, 0, (LPARAM)selectedWindow);
+				goto consumeMessage;
+			}
+			// Alt-G - toggle grouping by app
+			if (keyGDown) {
+				handle selectedWindow = SelectedWindow;
+				Config.groupByApp = !Config.groupByApp;
+				SetRegKey(L"groupByApp", Config.groupByApp);
+				UpdateApps();
+				ResizeSwitcher();
+				SelectedApp = null;
+				SelectedWindow = selectedWindow;
+				for (int i = 0; i < AppsCount; i++) {
+					for (int j = 0; j < Apps[i].windowsCount; j++) {
+						if (Apps[i].windows[j] == selectedWindow) {
+							SelectedApp = &Apps[i];
+							SelectedWindow = Apps[i].windows[j];
+							break;
+						}
+					}
+					if (SelectedApp) break;
+				}
+				if (!SelectedApp && AppsCount > 0) {
+					SelectedApp = &Apps[0];
+					SelectedWindow = Apps[0].windows[0];
+				}
+				RedrawSwitcher();
+				PresentSwitcher();
 				goto consumeMessage;
 			}
 
@@ -2866,16 +3228,51 @@ static void OnWindowFocusChange(bool focused)
 
 static void OnWindowMouseMove(int x, int y)
 {
-	MouseX = x; // GetMessagePos
+	bool skip = (!MouseX && !MouseY) || (MouseX == x && MouseY == y);
+	MouseX = x;
 	MouseY = y;
-	//print(L"x%i y%i\n", MouseX, MouseY);
+	if (skip) {
+		return;
+	}
+	struct app* newMouseApp = GetAppForPosition(MouseX, MouseY);
+	if (MouseApp != newMouseApp) {
+		MouseApp = newMouseApp;
+		RedrawSwitcher();
+		PresentSwitcher();
+	}
+	SetCursor(LoadCursorW(null, MouseApp ? IDC_HAND : IDC_ARROW));
 }
 
 static void OnWindowMouseLeave(void)
 {
 	MouseX = 0;
 	MouseY = 0;
-	//print(L"x%i y%i\n", MouseX, MouseY);
+	if (MouseApp) {
+		MouseApp = null;
+		RedrawSwitcher();
+		PresentSwitcher();
+	}
+	SetCursor(LoadCursorW(null, IDC_ARROW));
+}
+
+static void OnWindowMouseDown(void)
+{
+	MouseDown = true;
+	RedrawSwitcher();
+	PresentSwitcher();
+	SetCursor(LoadCursorW(null, MouseApp ? IDC_HAND : IDC_ARROW));
+}
+
+static void OnWindowMouseUp(void)
+{
+	MouseDown = false;
+	if (MouseApp) {
+		SelectedApp = MouseApp;
+		SelectedWindow = SelectedApp->windows[0];
+		ShowWindowX(SelectedWindow);
+		CancelSwitcher(false);
+	}
+	SetCursor(LoadCursorW(null, IDC_ARROW));
 }
 
 static void OnWindowClose(void)
@@ -2898,6 +3295,16 @@ static i64 WindowProcedure(handle hwnd, u32 message, u64 wparam, i64 lparam)
 	case WM_CREATE:
 		OnWindowCreate();
 		break;
+	case WM_CMDTAB_ADD_TO_BLACKLIST:
+		ReportWindowHandle(Switcher, (handle)lparam);
+		break;
+	case WM_DPICHANGED:
+		if (SelectedWindow) {
+			ResizeSwitcher();
+			RedrawSwitcher();
+			PresentSwitcher();
+		}
+		break;
 	case WM_PAINT:
 		OnWindowPaint();
 		break;
@@ -2905,11 +3312,19 @@ static i64 WindowProcedure(handle hwnd, u32 message, u64 wparam, i64 lparam)
 		OnWindowFocusChange(wparam != WA_INACTIVE);
 		break;
 	case WM_MOUSEMOVE:
-		OnWindowMouseMove(LOWORD(lparam), HIWORD(lparam));
 		TrackMouseEvent(&(TRACKMOUSEEVENT) { .cbSize = sizeof(TRACKMOUSEEVENT), .dwFlags = TME_LEAVE, .hwndTrack = hwnd });
+		OnWindowMouseMove(LOWORD(lparam), HIWORD(lparam));
 		break;
 	case WM_MOUSELEAVE:
 		OnWindowMouseLeave();
+		break;
+	case WM_LBUTTONDOWN:
+		SetCapture(hwnd);
+		OnWindowMouseDown();
+		break;
+	case WM_LBUTTONUP:
+		ReleaseCapture();
+		OnWindowMouseUp();
 		break;
 	case WM_CLOSE:
 		OnWindowClose();
@@ -2940,7 +3355,7 @@ static VOID CALLBACK EventHookProcedure(HWINEVENTHOOK hook, ULONG event, HWND hw
 
 static bool HasAutorunLaunchArgument(u16* args)
 {
-	return !wcscmp(args, L"--autorun");
+	return !!wcsstr(args, L"--autorun");
 }
 
 static bool IsAutorunAlreadyConfigured(void)
@@ -3018,7 +3433,7 @@ static int RunCmdTab(handle instance, u16* args)
 	wcex.cbSize = sizeof wcex;
 	wcex.lpfnWndProc = (WNDPROC)WindowProcedure;
 	wcex.hInstance = instance;
-	wcex.hCursor = LoadCursor(instance, IDC_ARROW);
+	wcex.hCursor = LoadCursorW(null, IDC_ARROW);
 	wcex.lpszClassName = L"cmdtabSwitcher";
 	// Toolwindow + topmost; no WS_EX_LAYERED so the surface itself is fully opaque,
 	// and only the DWM blur effect provides the \"glass\" feel.

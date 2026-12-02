@@ -3,7 +3,7 @@ Fast and lightweight macOS-style Alt-Tab app/window switcher replacement for Win
 
 ### THIS FORK IS ALL MADE WITH AI
 
-![image](https://github.com/user-attachments/assets/1d223343-e5c3-4697-9a2b-8e4018d48e18)
+![cmdtab switcher](docs/preview.png)
 
 
 ### What's the deal?
@@ -33,7 +33,9 @@ The basics of window switching are easy to understand, but why is **cmdtab** *th
 - Reverse direction by holding Shift
 - Arrow keys are supported (selects apps in switcher)
 - Enter key is supported (switches to selected window)
-- ~~Mouse is supported (click an app icon to switch to that app)~~ (WIP!)
+- Mouse support (hover to highlight, click an app icon to switch to that app)
+- Toggle app-grouping on/off with Alt-G (persisted between runs)
+- Blacklist a window with Alt-B (persisted between runs)
 - Big readable app icons (not those tiny bewildering window previews)
 - Cancel and close the switcher by pressing Escape
 - Smart key capture so key presses don't unexpectedly bleed through to other apps
@@ -45,8 +47,11 @@ The basics of window switching are easy to understand, but why is **cmdtab** *th
 
 That's a lot of useful stuff, and the code is small! Go read it, and learn some C while you're at it.
 
+### Blacklist
+With the switcher open, press **Alt-B** to blacklist the selected window. Confirm the dialog and cmdtab stores the executable name and window class in `HKCU\Software\cmdtab\blacklist`, so matching windows no longer show up in the switcher. The built-in defaults (UWP hosts, SearchHost, StartMenuExperienceHost, Wispr Flow, Raycast) are kept as the initial list.
+
 ## Installing **cmdtab**
-There's no installation. Just download the [latest version](https://github.com/2b2tplayer/cmdtab/releases/latest) from the Releases section, unzip, and run. 
+There's no installation. Just download the [latest version](https://github.com/itsmaybetokyo/cmdtab/releases/latest) from the Releases section, unzip, and run. 
 
 ### Run as administrator
 **cmdtab** cannot see elevated applications like Task Manager unless you "Run as administrator", but works well otherwise.
@@ -57,12 +62,12 @@ There's no installation. Just download the [latest version](https://github.com/2
 
 It makes sense to have **cmdtab** "Run as administrator", and it makes sense to have **cmdtab** run automatically on login. Doing either is easy, but doing both, i.e. run automatically as administrator, is not so easy. The only way to run automatically as administrator is to use the Windows Task Scheduler. To create an appropriate scheduled task from the Command Prompt run this command:
 ```console
-schtasks /create /sc onlogon /rl highest /tn "cmdtab elevated autorun" /tr "C:\Users\<YOUR_USER_NAME>\Downloads\cmdtab-v1.5.1-win-x86_64\cmdtab.exe --autorun"
+schtasks /create /sc onlogon /rl highest /tn "cmdtab elevated autorun" /tr "C:\Users\<YOUR_USER_NAME>\Downloads\cmdtab-v2.6.0-win-x86_64\cmdtab.exe --autorun"
 ```
 You can further customize the scheduled task created by that command by running `taskschd.msc`.
 
 ### Uninstalling
-**cmdtab** leaves no trace on your system, except for a registry key if you choose "Yes" when  **cmdtab** prompts you about autorun (and the scheduled task mentioned above if you manually created it). You can remove this registry key by using **cmdtab** itself. Just run **cmdtab** one last time before you delete `cmdtab.exe` and choose "No" to autorun. This deletes any registry key **cmdtab** has created.
+**cmdtab** leaves no trace on your system, except for the autorun entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` if you choose "Yes" when **cmdtab** prompts you about autorun, your settings under `HKCU\Software\cmdtab` (app-grouping and blacklist), and the scheduled task mentioned above if you manually created it. Running **cmdtab** one last time and choosing "No" to autorun removes the autorun entry; deleting `HKCU\Software\cmdtab` clears the grouping and blacklist settings.
 
 ## Buildling from source
 These instructions require `git`, `cmake`, and *Visual Studio* or *MSBuild*.
